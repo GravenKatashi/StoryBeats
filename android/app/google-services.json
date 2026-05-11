@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "329852996947",
+    "project_id": "storybeats-70c93",
+    "storage_bucket": "storybeats-70c93.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:329852996947:android:a6ec8d78c40f4c6d37a5a6",
+        "android_client_info": {
+          "package_name": "com.storybeats.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCF0WQheqRAfCnN62YWjrhxqDSTIexP4LE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
