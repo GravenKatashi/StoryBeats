@@ -1,5 +1,4 @@
 import 'package:just_audio/just_audio.dart';
-import 'dart:html' as html;
 
 class AudioService {
   AudioService._internal();
