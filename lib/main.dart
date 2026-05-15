@@ -91,23 +91,10 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _currentIndex = 0;
-  late PageController _pageController;
 
   bool _showPlayerOverlay = false;
   Uint8List? _openedPdfBytes;
   String _openedPdfTitle = '';
-
-  @override
-  void initState() {
-    super.initState();
-    _pageController = PageController();
-  }
-
-  @override
-  void dispose() {
-    _pageController.dispose();
-    super.dispose();
-  }
 
   void _togglePlayerOverlay() {
     setState(() {
@@ -121,7 +108,6 @@ class _HomeScreenState extends State<HomeScreen> {
       _openedPdfTitle = title;
       _currentIndex = 0;
     });
-    _pageController.jumpToPage(0);
   }
 
   void _closePdf() {
@@ -293,9 +279,9 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             centerTitle: true,
           ),
-          body: PageView(
-            controller: _pageController,
-            physics: const NeverScrollableScrollPhysics(),
+          body: IndexedStack(
+            index: _currentIndex,
+            sizing: StackFit.expand,
             children: pages,
           ),
           bottomNavigationBar: Column(
@@ -305,11 +291,6 @@ class _HomeScreenState extends State<HomeScreen> {
               BottomNavigationBar(
                 currentIndex: _currentIndex,
                 onTap: (index) {
-                  _pageController.animateToPage(
-                    index,
-                    duration: const Duration(milliseconds: 300),
-                    curve: Curves.easeInOut,
-                  );
                   setState(() => _currentIndex = index);
                 },
                 type: BottomNavigationBarType.fixed,

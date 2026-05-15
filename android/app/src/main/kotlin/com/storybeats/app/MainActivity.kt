@@ -1,4 +1,4 @@
-package com.example.storybeats
+package com.storybeats.app
 
 import io.flutter.embedding.android.FlutterActivity
 

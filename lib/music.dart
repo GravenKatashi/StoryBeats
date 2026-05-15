@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:dotted_border/dotted_border.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -5,6 +8,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'audio_service.dart';
 import 'music_player_page.dart';
+import 'music_fs_stub.dart' if (dart.library.io) 'music_fs_io.dart' as music_fs;
 
 class MusicPage extends StatefulWidget {
   final bool isDarkMode;
@@ -21,149 +25,230 @@ class MusicPage extends StatefulWidget {
 }
 
 class _MusicPageState extends State<MusicPage> {
+  static const _prefsKeyJson = 'local_songs_json';
+
   final FirebaseFirestore firestore = FirebaseFirestore.instance;
   late SharedPreferences prefs;
 
   List<Map<String, String>> songs = [];
   bool isLoading = true;
 
+  Map<String, String> _normalizeSongMap(Map<String, dynamic> raw) {
+    return {
+      'title': raw['title']?.toString() ?? 'Unknown',
+      'artist': raw['artist']?.toString() ?? 'Unknown',
+      'url': raw['url']?.toString() ?? '',
+      'isLocal': raw['isLocal']?.toString() ?? 'true',
+      'fileName': raw['fileName']?.toString() ?? '',
+      'firestoreDocId': raw['firestoreDocId']?.toString() ?? '',
+    };
+  }
+
   void deleteSong(int index) async {
     final songToDelete = songs[index];
+    final path = songToDelete['url'];
+    if (path != null && path.isNotEmpty) {
+      await music_fs.deleteLocalSongFile(path);
+    }
+    final docId = songToDelete['firestoreDocId'];
+    if (docId != null && docId.isNotEmpty) {
+      try {
+        await firestore.collection('music_tracks').doc(docId).delete();
+      } catch (e) {
+        debugPrint('Error deleting Firestore metadata: $e');
+      }
+    }
     setState(() {
       songs.removeAt(index);
     });
-    
-    // Update local storage
     await _saveSongsLocally();
   }
 
-  /// Add music from local file and save to local storage
+  /// Add music from device storage; file bytes are copied into app-private storage.
   Future<void> addMusicFromFile() async {
-    FilePickerResult? result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['mp3', 'wav', 'aac', 'm4a', 'ogg'],
-    );
-    if (result != null && result.files.isNotEmpty) {
+    if (kIsWeb) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Adding local music files is supported on mobile and desktop, not in the browser.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    try {
+      FilePickerResult? result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['mp3', 'wav', 'aac', 'm4a', 'ogg'],
+        allowMultiple: false,
+        withReadStream: true,
+      );
+
+      if (result == null || result.files.isEmpty) return;
+
       final file = result.files.first;
-      
-      // Extract filename
-      String fileName = file.name;
-      String title = fileName.split('.').first;
-      
-      // For web, use the file name; for mobile, use the path
-      String fileIdentifier = (file.path != null && file.path!.isNotEmpty) 
-          ? file.path! 
-          : file.name;
-      
-      final newSong = {
-        "title": title,
-        "artist": "Local File",
-        "url": fileIdentifier,
-        "isLocal": "true",
-        "fileName": fileName,
+      final fileName = file.name;
+      final title = fileName.contains('.')
+          ? fileName.substring(0, fileName.lastIndexOf('.'))
+          : fileName;
+
+      final savedPath = await music_fs.copyPickedSongToAppLibrary(file);
+      if (savedPath == null || savedPath.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Could not read that file. Try another folder or file, or grant storage permission.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      String firestoreDocId = '';
+      try {
+        final doc = await firestore.collection('music_tracks').add({
+          'title': title,
+          'artist': 'Local File',
+          'file_name': fileName,
+          'added_at': FieldValue.serverTimestamp(),
+        });
+        firestoreDocId = doc.id;
+      } catch (e) {
+        debugPrint('Error saving metadata to Firestore: $e');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Saved locally, but Firestore metadata failed: $e',
+              ),
+            ),
+          );
+        }
+      }
+
+      final newSong = <String, String>{
+        'title': title,
+        'artist': 'Local File',
+        'url': savedPath,
+        'isLocal': 'true',
+        'fileName': fileName,
+        'firestoreDocId': firestoreDocId,
       };
-      
+
       setState(() {
         songs.add(newSong);
       });
-      
-      // Save to local storage
+
       await _saveSongsLocally();
-      
-      // Show success message
+
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Added: $title")),
+          SnackBar(content: Text('Added: $title')),
         );
       }
-      
-      print("Added song: $title - $fileIdentifier");
+    } catch (e, st) {
+      debugPrint('addMusicFromFile: $e\n$st');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not add music: $e')),
+        );
+      }
     }
   }
 
-  /// Save songs list to local storage
   Future<void> _saveSongsLocally() async {
     prefs = await SharedPreferences.getInstance();
-    
-    // Convert songs list to JSON strings
-    final songsList = songs.map((song) {
-      return '${song["title"]}|${song["artist"]}|${song["url"]}|${song["isLocal"]}|${song["fileName"] ?? ""}';
-    }).toList();
-    
-    await prefs.setStringList('local_songs', songsList);
-    print("Saved ${songsList.length} songs to local storage");
-    for (var song in songsList) {
-      print("  - $song");
-    }
+    final encoded = jsonEncode(songs);
+    await prefs.setString(_prefsKeyJson, encoded);
   }
 
-  /// Load songs from local storage
   Future<void> _loadSongsLocally() async {
     prefs = await SharedPreferences.getInstance();
-    
-    final localSongs = prefs.getStringList('local_songs') ?? [];
-    print("Loaded ${localSongs.length} songs from local storage");
-    
+
+    List<Map<String, String>> loaded = [];
+
+    final jsonStr = prefs.getString(_prefsKeyJson);
+    if (jsonStr != null && jsonStr.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(jsonStr) as List<dynamic>;
+        loaded = decoded
+            .map((e) => _normalizeSongMap(e as Map<String, dynamic>))
+            .where((s) => s['title']!.isNotEmpty)
+            .toList();
+      } catch (e) {
+        debugPrint('Error parsing local_songs_json: $e');
+      }
+    }
+
+    if (loaded.isEmpty) {
+      final legacy = prefs.getStringList('local_songs') ?? [];
+      loaded = legacy
+          .where((songStr) {
+            final parts = songStr.split('|');
+            return parts.isNotEmpty && parts[0].isNotEmpty;
+          })
+          .map((songStr) {
+            final parts = songStr.split('|');
+            return _normalizeSongMap({
+              'title': parts.isNotEmpty ? parts[0] : 'Unknown',
+              'artist': parts.length > 1 ? parts[1] : 'Unknown',
+              'url': parts.length > 2 ? parts[2] : '',
+              'isLocal': parts.length > 3 ? parts[3] : 'true',
+              'fileName': parts.length > 4 ? parts[4] : '',
+            });
+          })
+          .toList();
+
+      if (loaded.isNotEmpty) {
+        await prefs.setString(_prefsKeyJson, jsonEncode(loaded));
+      }
+    }
+
     setState(() {
-      songs = localSongs.where((songStr) {
-        final parts = songStr.split('|');
-        return parts.isNotEmpty && parts[0].isNotEmpty;
-      }).map((songStr) {
-        final parts = songStr.split('|');
-        return {
-          "title": parts.length > 0 ? parts[0] : "Unknown",
-          "artist": parts.length > 1 ? parts[1] : "Unknown",
-          "url": parts.length > 2 ? parts[2] : "",
-          "isLocal": parts.length > 3 ? parts[3] : "true",
-          "fileName": parts.length > 4 ? parts[4] : "",
-        };
-      }).toList();
+      songs = loaded;
       isLoading = false;
     });
-    
-    print("Parsed songs: ${songs.length}");
-    for (var song in songs) {
-      print("  - ${song["title"]} (${song["url"]})");
-    }
   }
 
   /// Save song play history to Firebase (name and timestamp only)
   Future<void> _saveSongToHistory(String songTitle) async {
     try {
-      await firestore.collection("music_history").add({
-        "song_name": songTitle,
-        "played_at": Timestamp.now(),
+      await firestore.collection('music_history').add({
+        'song_name': songTitle,
+        'played_at': Timestamp.now(),
       });
     } catch (e) {
-      print("Error saving to Firebase: $e");
+      debugPrint('Error saving to Firebase: $e');
     }
   }
 
   /// Navigate to player page and play song
   Future<void> _playSong(int index) async {
     final song = songs[index];
-    final filePath = song["url"]!;
-    
-    // Save to Firebase history
-    await _saveSongToHistory(song["title"]!);
-    
-    // Play the song
+    final filePath = song['url']!;
+
+    await _saveSongToHistory(song['title']!);
+
     await AudioService.instance.play(filePath, index);
-    
-    // Navigate to player page
+
     if (mounted) {
       Navigator.push(
         context,
         PageRouteBuilder(
           pageBuilder: (context, animation, secondaryAnimation) =>
               MusicPlayerPage(
-            title: song["title"]!,
-            artist: song["artist"] ?? "Unknown",
-            currentIndex: index,
-            songs: songs,
-            isDarkMode: widget.isDarkMode,
-            textColor: widget.textColor,
-          ),
+                title: song['title']!,
+                artist: song['artist'] ?? 'Unknown',
+                currentIndex: index,
+                songs: songs,
+                isDarkMode: widget.isDarkMode,
+                textColor: widget.textColor,
+              ),
           transitionDuration: const Duration(milliseconds: 300),
           transitionsBuilder: (context, animation, secondaryAnimation, child) {
             final tween = Tween(begin: const Offset(0, 1), end: Offset.zero);
@@ -203,7 +288,7 @@ class _MusicPageState extends State<MusicPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            "Music Library",
+            'Music Library',
             style: TextStyle(
               fontSize: 22,
               fontWeight: FontWeight.bold,
@@ -213,7 +298,6 @@ class _MusicPageState extends State<MusicPage> {
 
           const SizedBox(height: 12),
 
-          /// DOTTED UPLOAD BUTTON (Local file only)
           GestureDetector(
             onTap: addMusicFromFile,
             child: DottedBorder(
@@ -226,7 +310,7 @@ class _MusicPageState extends State<MusicPage> {
                 width: double.infinity,
                 alignment: Alignment.center,
                 child: Text(
-                  "Add Local File",
+                  kIsWeb ? 'Local files (use app on device)' : 'Add from device',
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.bold,
@@ -245,7 +329,9 @@ class _MusicPageState extends State<MusicPage> {
             child: songs.isEmpty
                 ? Center(
                     child: Text(
-                      "No songs added yet. Tap 'Add Local File' to get started!",
+                      kIsWeb
+                          ? 'Open StoryBeats on Android, iOS, Windows, or macOS to add music from your folders.'
+                          : 'No songs yet. Tap above to pick an audio file from your device — it will be copied into app storage.',
                       style: TextStyle(
                         color: isDarkMode ? Colors.white70 : Colors.grey,
                         fontSize: 14,
@@ -272,11 +358,11 @@ class _MusicPageState extends State<MusicPage> {
                           child: const Icon(Icons.music_note),
                         ),
                         title: Text(
-                          song["title"] ?? "",
+                          song['title'] ?? '',
                           style: TextStyle(color: textColor),
                         ),
                         subtitle: Text(
-                          song["artist"] ?? "",
+                          song['artist'] ?? '',
                           style: TextStyle(
                             color: isDarkMode ? Colors.white70 : Colors.grey,
                           ),
